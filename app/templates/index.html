@@ -38,6 +38,7 @@
   #result { margin-top:12px; padding:10px 12px; border-radius:8px; display:none; white-space:pre-wrap; font-size:13px; }
   #result.ok { display:block; background:#ecfdf3; color:var(--green); border:1px solid #b7e4c7; }
   #result.err { display:block; background:#fef2f2; color:var(--red); border:1px solid #fecaca; }
+  #result.pending { display:block; background:#eff6ff; color:var(--blue); border:1px solid #bfdbfe; }
   table { width:100%; border-collapse:collapse; font-size:13px; }
   th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); }
   th { color:var(--muted); font-weight:600; }
@@ -46,6 +47,9 @@
   .tag.fail { background:#fee2e2; color:var(--red); }
   .muted { color:var(--muted); }
   .row2 { margin-top:16px; }
+  .acc { margin-top:10px; padding-top:8px; border-top:1px dashed var(--line);
+         font-size:12px; color:var(--muted); line-height:1.6; }
+  .acc b { color:var(--ink); font-weight:600; }
 </style>
 </head>
 <body>
@@ -78,11 +82,23 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const fmt = (n) => n == null ? "—" : Number(n).toLocaleString("zh-CN") + " B";
+const peakMem = (d) => d.single_link_detail_peak ?? d.accounting?.single_link_detail_peak ?? null;
+const peakTemp = (d) => d.billing_temp_peak_bytes ?? d.accounting?.billing_temp_peak_bytes ?? null;
 let projects = [];
+
+function showResult(kind, text) {
+  const box = $("result");
+  box.className = kind === "ok" ? "ok" : "err";
+  box.textContent = text;
+}
 
 async function load() {
   const res = await fetch("/api/projects");
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !Array.isArray(data.projects)) {
+    showResult("err", `刷新用量失败（${data.code || res.status}）：${data.message || "服务暂时不可用"}`);
+    return;
+  }
   projects = data.projects;
   renderCards();
   renderSelectors();
@@ -94,6 +110,11 @@ function renderCards() {
     const quota = p.quota_bytes == null ? null : p.quota_bytes;
     const pct = quota ? Math.min(100, (p.usage_bytes / quota) * 100) : 0;
     const over = quota && p.usage_bytes > quota;
+    const acc = p.accounting || {};
+    const accLine = acc.single_link_detail_peak != null ? `
+      <div class="acc">本次刷新核算：内存单链接明细峰值 <b>${acc.single_link_detail_peak}</b> 条
+        （每请求上限 ${acc.mem_detail_limit ?? 1024}）· 计费临时文件峰值 <b>${fmt(acc.billing_temp_peak_bytes)}</b>
+        （放在制品卷外，核算结束已清理；共遍历 ${acc.accounting_walks ?? "—"} 次）</div>` : "";
     const dirs = p.directories.map((d) => `
       <div class="dir">
         <div><div>${d.name}</div>
@@ -112,6 +133,7 @@ function renderCards() {
         <span>去重 inode / 文件条目</span><b>${p.unique_inodes} / ${p.file_entries}</b>
       </div>
       <div class="dirs">${dirs}</div>
+      ${accLine}
     </article>`;
   }).join("");
 }
@@ -149,8 +171,12 @@ async function loadEvents() {
   const { events } = await res.json();
   const rows = [...events].reverse().map((e) => {
     const ok = e.status === "success";
+    const meter = ok && e.single_link_detail_peak != null
+      ? `｜内存明细峰值 ${e.single_link_detail_peak} 条 · 临时文件峰值 ${fmt(e.billing_temp_peak_bytes)}`
+      : "";
+    const residual = ok && e.source_residual_bytes ? `｜来源剩余硬链接计费 ${fmt(e.source_residual_bytes)}` : "";
     const detail = ok
-      ? `增量 ${fmt(e.delta_bytes)}（共享免计 ${fmt(e.shared_bytes)}）`
+      ? `增量 ${fmt(e.delta_bytes)}（共享免计 ${fmt(e.shared_bytes)}）${residual}${meter}`
       : `${e.message || ""}`;
     return `<tr>
       <td>${e.id}</td><td>${e.timestamp}</td>
@@ -166,34 +192,58 @@ $("refresh").addEventListener("click", () => { load(); });
 $("form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const box = $("result");
-  box.className = "";
-  box.textContent = "移交中…";
-  const res = await fetch("/api/handover", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      source: $("source").value,
-      target: $("target").value,
-      directory: $("directory").value,
-    }),
-  });
-  const data = await res.json();
-  if (res.ok) {
-    box.className = "ok";
-    box.textContent =
-      `移交成功：${data.from}/${data.directory} → ${data.to}\n` +
-      `实际增量 ${fmt(data.delta_bytes)}，共享 inode ${data.shared_inodes} 个（免计 ${fmt(data.shared_bytes)}）\n` +
-      `移交后用量：${data.from} ${fmt(data.after[data.from].usage_bytes)}，` +
-      `${data.to} ${fmt(data.after[data.to].usage_bytes)}`;
-  } else {
+  const btn = $("form").querySelector('button[type="submit"]');
+  box.className = "pending";
+  box.textContent = "移交中…（小文件很多时核算可能需要数秒，请勿重复提交）";
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch("/api/handover", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        source: $("source").value,
+        target: $("target").value,
+        directory: $("directory").value,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.status === "ok") {
+      box.className = "ok";
+      const limit = data.accounting?.mem_detail_limit ?? 1024;
+      const pm = peakMem(data);
+      const pt = peakTemp(data);
+      const residual = data.source_residual_bytes
+        ? `\n来源项目仍有 ${data.source_residual_inodes} 个硬链接 inode，继续计费 ${fmt(data.source_residual_bytes)}`
+        : "";
+      box.textContent =
+        `移交成功：${data.from}/${data.directory} → ${data.to}\n` +
+        `实际增量 ${fmt(data.delta_bytes)}，共享 inode ${data.shared_inodes} 个（免计 ${fmt(data.shared_bytes)}）\n` +
+        `移交后用量：${data.from} ${fmt(data.after[data.from].usage_bytes)}，` +
+        `${data.to} ${fmt(data.after[data.to].usage_bytes)}${residual}\n` +
+        `本次内存中单链接文件明细峰值：${pm ?? "—"} 条（每请求同时保留上限 ${limit} 条）\n` +
+        `计费临时文件峰值总字节：${fmt(pt)}（临时文件位于制品卷外，核算结束已清理）`;
+    } else {
+      box.className = "err";
+      const d = data.details || {};
+      let extra = "\n原目录已保留在来源项目";
+      if (d.quota_bytes != null) {
+        extra = `\n配额 ${fmt(d.quota_bytes)}，当前 ${fmt(d.current_usage_bytes)}，预计 ${fmt(d.projected_usage_bytes)}，原目录已保留在来源项目`;
+      } else if (data.code === "billing_temp_space") {
+        const cap = d.cap_bytes != null ? `，本次临时预算上限 ${fmt(d.cap_bytes)}` : "";
+        const rb = d.rolled_back != null ? `；移动后复核异常已${d.rolled_back ? "回滚" : "回滚失败需人工介入"}` : "";
+        extra = `\n计费临时空间不足（${d.reason || "spill"}${cap}），核算中止${rb}；原目录保留在来源项目，临时文件已清理`;
+      } else if (d.rolled_back === true) {
+        extra = "\n移交后复核不一致，已自动回滚，原目录恢复在来源项目";
+      }
+      box.textContent = `移交失败（${data.code || res.status}）：${data.message || "未知错误"}${extra}`;
+    }
+    load();
+  } catch (err) {
     box.className = "err";
-    const d = data.details || {};
-    const extra = d.quota_bytes != null
-      ? `\n配额 ${fmt(d.quota_bytes)}，当前 ${fmt(d.current_usage_bytes)}，预计 ${fmt(d.projected_usage_bytes)}，原目录已保留在来源项目`
-      : "\n原目录已保留在来源项目";
-    box.textContent = `移交失败（${data.code}）：${data.message}${extra}`;
+    box.textContent = `移交请求失败：${err}`;
+  } finally {
+    if (btn) btn.disabled = false;
   }
-  load();
 });
 
 load();

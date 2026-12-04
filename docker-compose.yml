@@ -12,6 +12,17 @@ services:
     environment:
       ARTIFACT_ROOT: /data
       QUOTA_FILE: /data/config/quotas.json
+      # Bounded billing accounting: single-link inode details are buffered at
+      # most 1024 records in memory per walk and overflow to JSONL spill files
+      # in BILLING_TMP_DIR. This directory is on the container filesystem,
+      # OUTSIDE the artifact named volume (/data), and spill files are deleted
+      # as soon as each accounting walk finishes.
+      BILLING_TMP_DIR: /tmp/artifact-billing
+      BILLING_MEM_DETAIL_LIMIT: "1024"
+      # Optional logical cap on spill bytes per accounting walk; unset means
+      # only the real filesystem space limits apply. Set a small value (e.g.
+      # "20480") to drill the billing_temp_space abort / source retention path.
+      # BILLING_TMP_MAX_BYTES: "20971520"
     restart: unless-stopped
 
 volumes:

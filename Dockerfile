@@ -2,7 +2,9 @@ FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    ARTIFACT_ROOT=/data
+    ARTIFACT_ROOT=/data \
+    BILLING_TMP_DIR=/tmp/artifact-billing \
+    BILLING_MEM_DETAIL_LIMIT=1024
 
 WORKDIR /app
 

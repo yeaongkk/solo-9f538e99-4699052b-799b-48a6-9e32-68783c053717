@@ -6,7 +6,19 @@ import os
 
 from flask import Flask, jsonify, render_template, request
 
-from storage import HandoverError, Store
+try:  # `python app/web.py` or scripts that put app/ on sys.path
+    from storage import HandoverError, Store
+except ImportError:  # gunicorn `app.web:app` from the image workdir
+    from .storage import HandoverError, Store
+
+
+#: Handover rejection codes that leave the source directory in place and are
+#: reported as 409 Conflict to the browser.
+HANDOVER_CONFLICT_CODES = {
+    "quota_exceeded",
+    "name_conflict",
+    "billing_temp_space",
+}
 
 
 def create_app() -> Flask:
@@ -23,7 +35,21 @@ def create_app() -> Flask:
 
     @app.get("/api/projects")
     def api_projects():
-        return jsonify({"projects": store.overview()})
+        try:
+            return jsonify({"projects": store.overview()})
+        except HandoverError as exc:
+            status = 507 if exc.code == "billing_temp_space" else 400
+            return (
+                jsonify(
+                    {
+                        "status": "error",
+                        "code": exc.code,
+                        "message": exc.message,
+                        "details": exc.details,
+                    }
+                ),
+                status,
+            )
 
     @app.post("/api/handover")
     def api_handover():
@@ -44,7 +70,7 @@ def create_app() -> Flask:
                         "details": exc.details,
                     }
                 ),
-                409 if exc.code in {"quota_exceeded", "name_conflict"} else 400,
+                409 if exc.code in HANDOVER_CONFLICT_CODES else 400,
             )
         return jsonify(result)
 

@@ -18,6 +18,16 @@ seeded demo data. It verifies:
   8. concurrency: two handovers racing for the same source directory, one
      wins and the other fails cleanly
   9. unsafe path components are rejected
+ 10. commit-time revalidation when the source tree changes mid-walk
+ 11. many single-link files: in-memory detail window capped at 1024, spill
+     files live outside the artifact root and are cleaned after accounting
+ 12. handover receipt carries the peak in-memory detail count and peak spill
+     bytes; cross-project shared inodes are exempted; links remaining in the
+     source project keep being billed
+ 13. billing-temp-space abort (logical cap and mid-spill failure) leaves the
+     source directory untouched and removes every temp file
+ 14. post-rename verification mismatch / temp failure triggers rollback so the
+     directory returns to the source project
 """
 
 from __future__ import annotations
@@ -30,6 +40,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 
+import storage as storage_mod  # noqa: E402
 from storage import HandoverError, Store, account_tree  # noqa: E402
 
 PASS = 0
@@ -62,7 +73,7 @@ def link(src: str, dst: str) -> None:
     os.link(src, dst)
 
 
-def new_store(root: str, quotas: dict | None = None) -> Store:
+def new_store(root: str, quotas: dict | None = None, **kwargs) -> Store:
     os.makedirs(os.path.join(root, "projects"), exist_ok=True)
     cfg = os.path.join(root, "config")
     os.makedirs(cfg, exist_ok=True)
@@ -70,7 +81,18 @@ def new_store(root: str, quotas: dict | None = None) -> Store:
 
     with open(os.path.join(cfg, "quotas.json"), "w", encoding="utf-8") as fh:
         json.dump(quotas or {}, fh)
-    return Store(root=root)
+    return Store(root=root, **kwargs)
+
+
+def billing_dir_for(root: str) -> str:
+    """A spill directory sibling of the artifact root (therefore outside it)."""
+    return os.path.join(os.path.dirname(root), f"billing-{os.path.basename(root)}")
+
+
+def billing_leftovers(billing_dir: str) -> list[str]:
+    if not os.path.isdir(billing_dir):
+        return []
+    return [n for n in os.listdir(billing_dir) if n.startswith("billing-")]
 
 
 # --------------------------------------------------------------------- tests
@@ -386,6 +408,259 @@ def test_concurrent_modification_revalidation(root: str) -> None:
           store.project_detail("t")["usage_bytes"] == expected)
 
 
+def test_bounded_single_link_spill(root: str) -> None:
+    print("\n[11] 大量单链接文件：内存明细 ≤1024，溢出临时文件在卷外且用后清理")
+    billing_dir = billing_dir_for(root)
+    store = new_store(
+        root,
+        quotas={"p": 10 ** 12},
+        billing_tmp_dir=billing_dir,
+        mem_detail_limit=1024,
+    )
+    p = os.path.join(root, "projects", "p")
+    big = os.path.join(p, "lots")
+    n = 5000
+    for i in range(n):
+        write(os.path.join(big, f"f{i:05d}.bin"), 128, f"f{i}")
+
+    detail = store.project_detail("p")
+    acc = detail["accounting"]
+    check("内存单链接明细峰值恰好达到硬上限 1024",
+          acc["single_link_detail_peak"] == 1024,
+          f"got {acc['single_link_detail_peak']}")
+    check("计费临时文件峰值字节 > 0（明细确实溢出）",
+          acc["billing_temp_peak_bytes"] > 0,
+          str(acc["billing_temp_peak_bytes"]))
+    check("临时目录被判定在制品卷之外", acc["billing_tmp_outside_volume"] is True)
+    check("刷新用量 = 5000 × 128 = 640000",
+          detail["usage_bytes"] == n * 128, f"got {detail['usage_bytes']}")
+    check("唯一 inode 数 = 5000", detail["unique_inodes"] == n)
+    check("刷新接口返回核算峰值字段",
+          detail["accounting"]["mem_detail_limit"] == 1024)
+    leftover = billing_leftovers(billing_dir)
+    check("刷新核算结束后无计费临时文件残留", leftover == [], str(leftover[:3]))
+
+    # Direct walk with a tiny window: peak must equal the window, and the
+    # spill file must be removed even though records overflow.
+    direct_dir = os.path.join(os.path.dirname(root), f"direct-billing-{os.path.basename(root)}")
+    account = account_tree(
+        big, tmp_dir=direct_dir, mem_detail_limit=7,
+    )
+    check("小窗口下峰值 = 7", account.stats.mem_detail_peak == 7,
+          str(account.stats.mem_detail_peak))
+    check("小窗口下确实发生溢出", account.stats.spill_records > 0,
+          str(account.stats.spill_records))
+    check("直算用量仍正确", account.usage_bytes == n * 128)
+    check("直算结束后临时文件已清理",
+          billing_leftovers(direct_dir) == [],
+          str(billing_leftovers(direct_dir)[:3]))
+
+
+def test_handover_receipt_meters_and_residual(root: str) -> None:
+    print("\n[12] 移交回执峰值字段、跨项目共享免计、来源残留链接继续计费")
+    billing_dir = billing_dir_for(root)
+    store = new_store(
+        root,
+        quotas={"a": 10 ** 12, "b": 10 ** 12},
+        billing_tmp_dir=billing_dir,
+        mem_detail_limit=256,
+    )
+    pa = os.path.join(root, "projects", "a")
+    pb = os.path.join(root, "projects", "b")
+    pack = os.path.join(pa, "pack")
+    n = 2000
+    for i in range(n):
+        write(os.path.join(pack, f"f{i:05d}.bin"), 64, f"f{i}")
+    # Shared inode S inside the moving directory, with one link already in
+    # the target project and one residual link left in the source project.
+    write(os.path.join(pack, "shared.bin"), 5_000, "shared")
+    link(os.path.join(pack, "shared.bin"),
+         os.path.join(pb, "cache", "shared.bin"))
+    link(os.path.join(pack, "shared.bin"),
+         os.path.join(pa, "keep", "shared-link.bin"))
+
+    result = store.handover("a", "b", "pack")
+    check("移交成功", result["status"] == "ok")
+    check("回执顶层含内存明细峰值 = 256",
+          result["single_link_detail_peak"] == 256,
+          str(result.get("single_link_detail_peak")))
+    check("回执顶层含临时文件峰值字节 > 0",
+          result["billing_temp_peak_bytes"] > 0,
+          str(result.get("billing_temp_peak_bytes")))
+    check("回执 accounting 对象峰值一致",
+          result["accounting"]["single_link_detail_peak"] == 256
+          and result["accounting"]["billing_temp_peak_bytes"]
+          == result["billing_temp_peak_bytes"])
+    check("共享 inode 数 = 1", result["shared_inodes"] == 1,
+          str(result["shared_inodes"]))
+    check("共享免计字节 = 5000", result["shared_bytes"] == 5_000,
+          str(result["shared_bytes"]))
+    check("实际增量 = 2000×64 = 128000", result["delta_bytes"] == 128_000,
+          str(result["delta_bytes"]))
+    check("来源残留硬链接 inode = 1",
+          result["source_residual_inodes"] == 1,
+          str(result.get("source_residual_inodes")))
+    check("来源残留继续计费字节 = 5000",
+          result["source_residual_bytes"] == 5_000,
+          str(result.get("source_residual_bytes")))
+    check("来源移走后仍按残留链接计费 5000",
+          result["after"]["a"]["usage_bytes"] == 5_000,
+          str(result["after"]["a"]))
+    check("目标移交后用量 = 133000（128000 新文件 + 共享 inode 一份）",
+          result["after"]["b"]["usage_bytes"] == 133_000,
+          str(result["after"]["b"]))
+    ino_s = os.stat(os.path.join(pb, "pack", "shared.bin")).st_ino
+    check("三个硬链接仍指向同一 inode",
+          os.stat(os.path.join(pb, "cache", "shared.bin")).st_ino == ino_s
+          and os.stat(os.path.join(pa, "keep", "shared-link.bin")).st_ino == ino_s
+          and os.stat(os.path.join(pb, "pack", "shared.bin")).st_nlink == 3)
+    check("移交后临时文件全部清理", billing_leftovers(billing_dir) == [],
+          str(billing_leftovers(billing_dir)[:3]))
+    last_event = store.events()[-1]
+    check("成功事件记录峰值字段",
+          last_event.get("single_link_detail_peak") == 256
+          and last_event.get("billing_temp_peak_bytes", 0) > 0,
+          str(last_event))
+
+
+def test_temp_space_abort_keeps_source(root: str) -> None:
+    print("\n[13] 临时计费空间不足：中止移交、目录留在来源、临时文件清理")
+    billing_dir = billing_dir_for(root)
+    store = new_store(
+        root,
+        quotas={"s": 10 ** 12, "t": 10 ** 12},
+        billing_tmp_dir=billing_dir,
+        mem_detail_limit=1024,
+        max_temp_bytes=4096,  # first 1024-record batch is far larger -> abort
+    )
+    ps = os.path.join(root, "projects", "s")
+    pt = os.path.join(root, "projects", "t")
+    big = os.path.join(ps, "big")
+    n = 3000
+    for i in range(n):
+        write(os.path.join(big, f"f{i:05d}.bin"), 200, f"space{i}")
+    os.makedirs(os.path.join(pt, "placeholder"), exist_ok=True)
+
+    try:
+        store.handover("s", "t", "big")
+        check("应抛出 billing_temp_space", False)
+    except HandoverError as exc:
+        check("错误码 = billing_temp_space", exc.code == "billing_temp_space", exc.code)
+        check("details 标明逻辑预算上限",
+              exc.details.get("reason") == "logical_cap"
+              and exc.details.get("cap_bytes") == 4096,
+              str(exc.details))
+    check("来源 big 目录原样保留", os.path.isdir(big))
+    check("来源 3000 个文件全部还在",
+          len(os.listdir(big)) == n, str(len(os.listdir(big))))
+    check("目标未出现 big", not os.path.exists(os.path.join(pt, "big")))
+    check("失败事件已记录",
+          any(e["status"] == "failed" and e["code"] == "billing_temp_space"
+              for e in store.events()))
+    check("中止后无计费临时文件残留",
+          billing_leftovers(billing_dir) == [],
+          str(billing_leftovers(billing_dir)[:3]))
+
+    # Mid-spill failure: a cap that admits several batches then rejects the
+    # next one must still delete the partially-written spill file.
+    mid_dir = os.path.join(os.path.dirname(root), f"mid-billing-{os.path.basename(root)}")
+    from billing import BillingTempSpace  # noqa: E402
+
+    try:
+        account_tree(
+            big,
+            tmp_dir=mid_dir,
+            mem_detail_limit=100,
+            max_temp_bytes=20_000,
+        )
+        check("中途空间不足应抛出 BillingTempSpace", False)
+    except BillingTempSpace:
+        check("直算抛出 BillingTempSpace", True)
+    check("中途失败的溢出文件也已清理",
+          billing_leftovers(mid_dir) == [],
+          str(billing_leftovers(mid_dir)[:3]))
+
+
+def test_verification_mismatch_rollback(root: str) -> None:
+    print("\n[14a] 移动后复核用量不一致：自动回滚，目录回到来源")
+    store = new_store(root, quotas={"s": 10 ** 12, "t": 10 ** 12})
+    ps = os.path.join(root, "projects", "s")
+    pt = os.path.join(root, "projects", "t")
+    write(os.path.join(ps, "hot", "h.bin"), 4_242, "h")
+    os.makedirs(os.path.join(pt, "placeholder"), exist_ok=True)
+
+    real_account = storage_mod.account_tree
+    calls = {"n": 0}
+
+    def corrupt_post_move(root_path, *args, **kwargs):
+        calls["n"] += 1
+        acc = real_account(root_path, *args, **kwargs)
+        # Walk #5 is the post-rename target-root verification walk.
+        if calls["n"] == 5:
+            return storage_mod.TreeAccount(
+                usage_bytes=acc.usage_bytes + 999,
+                file_entries=acc.file_entries,
+                unique_inodes=acc.unique_inodes,
+                multi_inodes=dict(acc.multi_inodes),
+                single_link_bytes=acc.single_link_bytes,
+                stats=acc.stats,
+            )
+        return acc
+
+    storage_mod.account_tree = corrupt_post_move
+    try:
+        try:
+            store.handover("s", "t", "hot")
+            check("应抛出 verification_failed", False)
+        except HandoverError as exc:
+            check("错误码 = verification_failed", exc.code == "verification_failed", exc.code)
+            check("details 标记已回滚", exc.details.get("rolled_back") is True,
+                  str(exc.details))
+    finally:
+        storage_mod.account_tree = real_account
+
+    check("回滚后来源 hot 目录恢复",
+          os.path.isdir(os.path.join(ps, "hot"))
+          and os.path.exists(os.path.join(ps, "hot", "h.bin")))
+    check("目标没有 hot 目录", not os.path.exists(os.path.join(pt, "hot")))
+
+
+def test_post_move_temp_abort_rollback(root: str) -> None:
+    print("\n[14b] 移动后复核遭遇临时空间不足：回滚并保留来源目录")
+    store = new_store(root, quotas={"s": 10 ** 12, "t": 10 ** 12})
+    ps = os.path.join(root, "projects", "s")
+    pt = os.path.join(root, "projects", "t")
+    write(os.path.join(ps, "warm", "w.bin"), 1_000, "w")
+    os.makedirs(os.path.join(pt, "placeholder"), exist_ok=True)
+
+    real_account = storage_mod.account_tree
+    calls = {"n": 0}
+
+    def fail_post_move(root_path, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 5:
+            raise HandoverError("billing_temp_space", "injected post-move spill failure")
+        return real_account(root_path, *args, **kwargs)
+
+    storage_mod.account_tree = fail_post_move
+    try:
+        try:
+            store.handover("s", "t", "warm")
+            check("应抛出 billing_temp_space", False)
+        except HandoverError as exc:
+            check("错误码保持 billing_temp_space",
+                  exc.code == "billing_temp_space", exc.code)
+            check("details 标记已回滚", exc.details.get("rolled_back") is True,
+                  str(exc.details))
+    finally:
+        storage_mod.account_tree = real_account
+
+    check("回滚后来源 warm 完整",
+          os.path.isdir(os.path.join(ps, "warm"))
+          and os.path.exists(os.path.join(ps, "warm", "w.bin")))
+    check("目标没有 warm 目录", not os.path.exists(os.path.join(pt, "warm")))
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="artifact-selftest-") as tmp:
         tests = [
@@ -399,6 +674,11 @@ def main() -> int:
             test_race_same_source,
             test_unsafe_names,
             test_concurrent_modification_revalidation,
+            test_bounded_single_link_spill,
+            test_handover_receipt_meters_and_residual,
+            test_temp_space_abort_keeps_source,
+            test_verification_mismatch_rollback,
+            test_post_move_temp_abort_rollback,
         ]
         for idx, fn in enumerate(tests):
             case_root = os.path.join(tmp, f"case{idx}")
