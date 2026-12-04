@@ -1,0 +1,19 @@
+services:
+  artifact-console:
+    build: .
+    image: artifact-handover-console:latest
+    container_name: artifact-handover-console
+    ports:
+      - "8000:8000"
+    volumes:
+      # One named volume = one data volume. All three sample projects and the
+      # hard links they share live here, so renames stay on one filesystem.
+      - artifact-data:/data
+    environment:
+      ARTIFACT_ROOT: /data
+      QUOTA_FILE: /data/config/quotas.json
+    restart: unless-stopped
+
+volumes:
+  artifact-data:
+    name: artifact-data

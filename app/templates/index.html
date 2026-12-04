@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>共享制品盘 · 目录移交台</title>
+<style>
+  :root { --bg:#f5f7fa; --card:#fff; --line:#e3e8ef; --ink:#1f2733; --muted:#6b7686;
+          --blue:#2563eb; --green:#15803d; --red:#b91c1c; --amber:#b45309; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 -apple-system,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;
+         background:var(--bg); color:var(--ink); }
+  header { padding:20px 28px 12px; }
+  header h1 { margin:0 0 4px; font-size:20px; }
+  header p { margin:0; color:var(--muted); }
+  main { padding:12px 28px 32px; max-width:1200px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(330px,1fr)); gap:16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  .card h2 { margin:0 0 10px; font-size:16px; display:flex; justify-content:space-between; align-items:center; }
+  .bar { height:8px; border-radius:6px; background:#edf1f6; overflow:hidden; margin:8px 0 6px; }
+  .bar > i { display:block; height:100%; background:var(--blue); }
+  .bar > i.over { background:var(--red); }
+  .kv { display:grid; grid-template-columns:1fr auto; gap:2px 12px; color:var(--muted); }
+  .kv b { color:var(--ink); font-weight:600; }
+  .dirs { margin-top:12px; border-top:1px solid var(--line); padding-top:10px; }
+  .dir { display:flex; justify-content:space-between; gap:8px; padding:6px 0;
+         border-bottom:1px dashed var(--line); align-items:center; }
+  .dir:last-child { border-bottom:none; }
+  .dir .meta { color:var(--muted); font-size:12px; }
+  .dir button { white-space:nowrap; }
+  button { border:1px solid var(--blue); background:var(--blue); color:#fff; border-radius:6px;
+           padding:5px 10px; cursor:pointer; font-size:13px; }
+  button.ghost { background:#fff; color:var(--blue); }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  form.handover { display:grid; grid-template-columns:1fr 1fr 1fr auto; gap:10px; align-items:end; }
+  label { display:block; font-size:12px; color:var(--muted); margin-bottom:4px; }
+  select, input { width:100%; padding:7px 8px; border:1px solid var(--line); border-radius:6px; font-size:13px; background:#fff; }
+  #result { margin-top:12px; padding:10px 12px; border-radius:8px; display:none; white-space:pre-wrap; font-size:13px; }
+  #result.ok { display:block; background:#ecfdf3; color:var(--green); border:1px solid #b7e4c7; }
+  #result.err { display:block; background:#fef2f2; color:var(--red); border:1px solid #fecaca; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:600; }
+  .tag { padding:1px 8px; border-radius:99px; font-size:12px; }
+  .tag.ok { background:#dcfce7; color:var(--green); }
+  .tag.fail { background:#fee2e2; color:var(--red); }
+  .muted { color:var(--muted); }
+  .row2 { margin-top:16px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>共享制品盘 · 目录移交台</h1>
+  <p>同一数据卷上的项目通过硬链接共用文件；每个项目对同一 inode 只计一次逻辑字节。</p>
+</header>
+<main>
+  <section class="card">
+    <form class="handover" id="form">
+      <div><label>来源项目</label><select id="source"></select></div>
+      <div><label>制品目录</label><select id="directory"></select></div>
+      <div><label>接手项目</label><select id="target"></select></div>
+      <button type="submit">执行移交</button>
+    </form>
+    <div id="result"></div>
+  </section>
+
+  <section class="grid" style="margin-top:16px" id="cards"></section>
+
+  <section class="card row2">
+    <h2>移交记录 <button class="ghost" id="refresh" type="button">刷新</button></h2>
+    <table>
+      <thead><tr><th>#</th><th>时间 (UTC)</th><th>来源 → 接手</th><th>目录</th><th>状态</th><th>说明 / 增量</th></tr></thead>
+      <tbody id="events"><tr><td colspan="6" class="muted">加载中…</td></tr></tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const fmt = (n) => n == null ? "—" : Number(n).toLocaleString("zh-CN") + " B";
+let projects = [];
+
+async function load() {
+  const res = await fetch("/api/projects");
+  const data = await res.json();
+  projects = data.projects;
+  renderCards();
+  renderSelectors();
+  loadEvents();
+}
+
+function renderCards() {
+  $("cards").innerHTML = projects.map((p) => {
+    const quota = p.quota_bytes == null ? null : p.quota_bytes;
+    const pct = quota ? Math.min(100, (p.usage_bytes / quota) * 100) : 0;
+    const over = quota && p.usage_bytes > quota;
+    const dirs = p.directories.map((d) => `
+      <div class="dir">
+        <div><div>${d.name}</div>
+          <div class="meta">${fmt(d.usage_bytes)} · ${d.unique_inodes} inode · ${d.file_entries} 个文件条目</div>
+        </div>
+        <button class="ghost" onclick="prefill('${p.name}','${d.name}')">选择移交</button>
+      </div>`).join("") || '<div class="muted">（空项目）</div>';
+    return `
+    <article class="card">
+      <h2><span>${p.name}</span>${over ? '<span class="tag fail">超额</span>' : ''}</h2>
+      <div class="bar"><i class="${over ? 'over' : ''}" style="width:${pct}%"></i></div>
+      <div class="kv">
+        <span>配额</span><b>${quota ? fmt(quota) : "不限"}</b>
+        <span>当前用量</span><b>${fmt(p.usage_bytes)}</b>
+        <span>剩余</span><b>${p.available_bytes == null ? "—" : fmt(p.available_bytes)}</b>
+        <span>去重 inode / 文件条目</span><b>${p.unique_inodes} / ${p.file_entries}</b>
+      </div>
+      <div class="dirs">${dirs}</div>
+    </article>`;
+  }).join("");
+}
+
+function renderSelectors() {
+  const names = projects.map((p) => p.name);
+  const curSrc = $("source").value;
+  $("source").innerHTML = names.map((n) => `<option>${n}</option>`).join("");
+  $("target").innerHTML = names.map((n) => `<option>${n}</option>`).join("");
+  if (names.includes(curSrc)) $("source").value = curSrc;
+  fillDirectories();
+}
+
+function fillDirectories() {
+  const src = projects.find((p) => p.name === $("source").value);
+  $("directory").innerHTML = (src ? src.directories : [])
+    .map((d) => `<option>${d.name}</option>`).join("");
+  // Default target to a different project.
+  const others = projects.map((p) => p.name).filter((n) => n !== $("source").value);
+  if (others.length && !others.includes($("target").value)) $("target").value = others[0];
+}
+
+window.prefill = (project, dir) => {
+  $("source").value = project;
+  fillDirectories();
+  $("directory").value = dir;
+  const others = projects.map((p) => p.name).filter((n) => n !== project);
+  if (others.length) $("target").value = others[0];
+};
+
+$("source").addEventListener("change", fillDirectories);
+
+async function loadEvents() {
+  const res = await fetch("/api/events");
+  const { events } = await res.json();
+  const rows = [...events].reverse().map((e) => {
+    const ok = e.status === "success";
+    const detail = ok
+      ? `增量 ${fmt(e.delta_bytes)}（共享免计 ${fmt(e.shared_bytes)}）`
+      : `${e.message || ""}`;
+    return `<tr>
+      <td>${e.id}</td><td>${e.timestamp}</td>
+      <td>${e.from} → ${e.to}</td><td>${e.directory}</td>
+      <td><span class="tag ${ok ? "ok" : "fail"}">${ok ? "成功" : "失败"}</span></td>
+      <td>${detail}</td></tr>`;
+  }).join("");
+  $("events").innerHTML = rows || '<tr><td colspan="6" class="muted">暂无记录</td></tr>';
+}
+
+$("refresh").addEventListener("click", () => { load(); });
+
+$("form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const box = $("result");
+  box.className = "";
+  box.textContent = "移交中…";
+  const res = await fetch("/api/handover", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      source: $("source").value,
+      target: $("target").value,
+      directory: $("directory").value,
+    }),
+  });
+  const data = await res.json();
+  if (res.ok) {
+    box.className = "ok";
+    box.textContent =
+      `移交成功：${data.from}/${data.directory} → ${data.to}\n` +
+      `实际增量 ${fmt(data.delta_bytes)}，共享 inode ${data.shared_inodes} 个（免计 ${fmt(data.shared_bytes)}）\n` +
+      `移交后用量：${data.from} ${fmt(data.after[data.from].usage_bytes)}，` +
+      `${data.to} ${fmt(data.after[data.to].usage_bytes)}`;
+  } else {
+    box.className = "err";
+    const d = data.details || {};
+    const extra = d.quota_bytes != null
+      ? `\n配额 ${fmt(d.quota_bytes)}，当前 ${fmt(d.current_usage_bytes)}，预计 ${fmt(d.projected_usage_bytes)}，原目录已保留在来源项目`
+      : "\n原目录已保留在来源项目";
+    box.textContent = `移交失败（${data.code}）：${data.message}${extra}`;
+  }
+  load();
+});
+
+load();
+setInterval(loadEvents, 5000);
+</script>
+</body>
+</html>
